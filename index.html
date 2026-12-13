@@ -1588,7 +1588,8 @@
 .header-notif{background:rgba(6,6,8,.55)!important;-webkit-backdrop-filter:blur(5px);backdrop-filter:blur(5px);border-color:rgba(255,255,255,.12)!important;color:rgba(255,255,255,.85)!important}
 </style>
 <style id="speed-overrides">
-html,body{touch-action:manipulation}
+#player-modal{will-change:auto!important}
+#player-modal.modal-ios-enter{animation:none!important}
 /* كل النوافذ: فتح وسدّ سريع وخفيف (transform/opacity فقط) */
 @keyframes aIn{from{transform:translate3d(0,3.5%,0)}to{transform:none}}
 @keyframes aOut{from{opacity:1}to{opacity:0}}
@@ -1926,7 +1927,7 @@ html,body{touch-action:manipulation}
 
 <!-- PLAYER MODAL -->
 <div id="player-modal" class="modal-screen hidden">
-    <iframe id="player-frame" allowfullscreen allow="autoplay; encrypted-media; picture-in-picture; fullscreen;" referrerpolicy="no-referrer"></iframe>
+    <iframe id="player-frame" allowfullscreen webkitallowfullscreen mozallowfullscreen allow="autoplay *; encrypted-media *; picture-in-picture *; fullscreen *" referrerpolicy="no-referrer"></iframe>
 
     <div class="player-loading-screen" id="player-loading">
         <div class="player-loading-bg" id="player-loading-bg"></div>
@@ -2188,20 +2189,19 @@ window.alert = function(msg){
 
 
     // ===== خط التقدم تحت كل فيلم/مسلسل =====
-    function dtWatchPct(id, type) {
-        try {
-            const w = JSON.parse(localStorage.getItem('alkabir_watched')) || [];
-            if (w.some(x => x.id == id && (!x.type || x.type === type))) return 100;
-        } catch (e) {}
-        const p = getItemProgress(id, type);
-        if (p && p.percent > 2) return p.percent >= 95 ? 100 : p.percent;
-        return 0;
-    }
     function dtDecorateAll() {
+        let watched = [];
+        try { watched = JSON.parse(localStorage.getItem('alkabir_watched')) || []; } catch (e) {}
+        const prog = getProgress();
+        const pctOf = (id, type) => {
+            if (watched.some(x => x.id == id && (!x.type || x.type === type))) return 100;
+            const p = prog[type + '_' + id];
+            return (p && p.percent > 2) ? (p.percent >= 95 ? 100 : p.percent) : 0;
+        };
         document.querySelectorAll('.movie-card').forEach(card => {
             const m = (card.getAttribute('onclick') || '').match(/openMedia\(\s*'?(\d+)'?\s*,\s*'(movie|tv)'/);
             if (!m) return;
-            const pct = dtWatchPct(m[1], m[2]);
+            const pct = pctOf(m[1], m[2]);
             card.querySelectorAll('.watch-progress-bar').forEach(b => b.remove());
             let line = card.querySelector('.dt-wline');
             if (!pct) { if (line) line.remove(); return; }
@@ -2219,12 +2219,18 @@ window.alert = function(msg){
     }
     (function () {
         let t = null;
-        const run = () => { clearTimeout(t); t = setTimeout(() => { try { dtDecorateAll(); } catch (e) {} }, 120); };
-        new MutationObserver(run).observe(document.body, { childList: true, subtree: true });
+        const run = () => { clearTimeout(t); t = setTimeout(() => { try { dtDecorateAll(); } catch (e) {} }, 150); };
+        new MutationObserver(muts => {
+            // نتجاهل تغييرات المشغّل (المؤقت يتحدث كل ثانية) حتى ما نثقل أثناء المشاهدة
+            for (const m of muts) {
+                const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+                if (el && el.closest && el.closest('#player-modal, #details-modal, #actor-modal, #notif-panel, #exit-toast')) continue;
+                run(); return;
+            }
+        }).observe(document.body, { childList: true, subtree: true });
         document.addEventListener('visibilitychange', run);
         const _cm = closeModal;
         closeModal = function () { const r = _cm.apply(this, arguments); setTimeout(run, 400); return r; };
-        document.addEventListener('click', () => setTimeout(run, 300), true);
         run();
     })();
 
@@ -4267,11 +4273,17 @@ window.alert = function(msg){
     /* كروم يتجاهل خطوات السجل اللي تنضاف بدون لمس المستخدم، فلازم نحجزها وقت اللمس.
        نحجز عدة خطوات وهمية، كل ضغطة رجوع تستهلك وحدة وتسوي popstate بدل الخروج من التطبيق. */
     try { history.scrollRestoration = 'manual'; } catch (e) {}
-    /* حارس الرجوع: المتصفح يتجاهل المداخل اللي تنضاف بدون لمسة من المستخدم، لذلك نضيفها فقط وقت اللمس */
+    /* حارس الرجوع: المتصفح يتجاهل المداخل اللي تنضاف بدون لمسة حقيقية من المستخدم، لذلك نضيفها فقط وقت لمسة فعلية.
+       إصلاح: لمسة التمرير (touchend بعد سحب) ما تعتبر لمسة حقيقية، وكانت تملأ السجل بمداخل "قابلة للتخطي"
+       فيخرج الموقع مباشرة. الآن نملأ فقط إذا navigator.userActivation.isActive. */
+    ['fullscreenchange', 'webkitfullscreenchange'].forEach(ev => document.addEventListener(ev, () => { window._fsAt = Date.now(); }));
     const BUF = 10;
-    let ignore = 0, last = 0, exitUntil = 0, refillT = null;
+    let ignore = 0, last = 0, exitUntil = 0, refillT = null, trav = false, travT = null, pendingFill = false;
     const cur = () => (history.state && history.state.ak) || 0;
+    const activated = () => { try { return !navigator.userActivation || navigator.userActivation.isActive; } catch (e) { return true; } };
     function fill() {                       // يُستدعى فقط من لمسة حقيقية
+        if (trav) { pendingFill = true; return; }          // ننتظر انتهاء الرجوع للجذر حتى ما يتلخبط السجل
+        if (!activated()) return;                          // لمسة تمرير/بدون تفاعل: لا نضيف مداخل (كانت سبب الخروج المباشر)
         try {
             let a = cur();
             if (a >= BUF) { last = a; return; }
@@ -4279,18 +4291,31 @@ window.alert = function(msg){
             last = cur();
         } catch (e) {}
     }
+    function travDone() {
+        clearTimeout(travT); trav = false;
+        if (pendingFill) { pendingFill = false; fill(); }
+    }
     function toRoot() {
         const nd = cur();
-        if (nd > 0) { ignore++; last = 0; try { history.go(-nd); } catch (e) { ignore--; } }
+        if (nd > 0) {
+            ignore++; last = 0; trav = true;
+            clearTimeout(travT);
+            travT = setTimeout(() => { ignore = 0; last = cur(); travDone(); }, 800);   // أمان: لو ما وصل popstate لا نبلع ضغطة الرجوع الجاية
+            try { history.go(-nd); } catch (e) { ignore--; travDone(); }
+        }
     }
     try { if (!history.state || history.state.ak == null) history.replaceState({ ak: 0 }, ''); } catch (e) {}
     last = cur();
-    ['touchend', 'pointerup', 'click'].forEach(ev => addEventListener(ev, () => { if (Date.now() >= exitUntil) fill(); }, { capture: true, passive: true }));
+    ['touchend', 'pointerup', 'click'].forEach(ev => addEventListener(ev, () => {
+        if (exitUntil) { exitUntil = 0; clearTimeout(refillT); }   // المستخدم كمّل استخدام التطبيق: نلغي "اضغط مرة ثانية للخروج" ونعبّي السجل (قبل كان يمنع التعبئة 2.5 ثانية)
+        fill();
+    }, { capture: true, passive: true }));
 
     addEventListener('popstate', e => {
         const nd = (e.state && e.state.ak) || 0;
-        if (ignore > 0) { ignore--; last = nd; return; }
+        if (ignore > 0) { ignore--; last = nd; if (ignore === 0) travDone(); return; }
         if (nd >= last) { last = nd; return; }       // تقدّم للأمام: نتجاهله
+        if (document.fullscreenElement || Date.now() - (window._fsAt || 0) < 1200) { last = nd; return; }   // دخول/خروج ملء الشاشة
         last = nd;
         if (closeTop()) return;                      // سكّرنا نافذة/قسم
         // الصفحة الرئيسية: أول ضغطة = رسالة، الضغطة الثانية تطلع من الموقع
